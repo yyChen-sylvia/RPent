@@ -12,23 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stage-specific RoboRubric progress monitor for ``rldx_skill`` / ``rldx_arm`` calls.
+"""Stage-specific RoboRubric progress monitor for ``rldx_skill`` / ``rldx_arm``.
 
-v2.1 Real-World Deployable Design (zero simulator rollback, fixed ``RLDX_MAX_CHUNKS=40``):
-  1. Sticky Macro English Rubric + optional 1-Demo anchor (``dynamic`` mode):
-     - ``stage_goal`` and ``stage_rubric`` are OPTIONAL on ``rldx_skill``/``rldx_arm``.
-     - Reuses active rubric within the same stage (zero per-step rewrite overhead),
-       enforces ASCII English, and initializes from the task's 1-Demo macro rubric
-       when an anchor JSONL file is provided.
-  2. Compact Deduped Sliding Window + Truth-Grounded Calibration:
-     - Shows ``active_rubric`` once at top level; history stores compact single-line traces.
-     - Cross-checks high visual scores (``E >= 0.80`` or ``pred == K``) against unmet
-       ``task_progress`` predicates to suppress visual over-optimism.
-  3. Unilateral Execution Anomaly Interrupt (real-world physical safety brake):
-     - NEVER stops early on high progress (avoids premature micro-state truncation).
-     - Stops mid-call at ``c=28`` ONLY on severe regression (``prev_max_E - cur_E >= 0.30``)
-       or unexpected grasp drop with low visual progress (``cur_E < 0.45``) and no
-       ``task_progress`` gain.
+Evaluates in-call ``chunk 0 -> c`` video prefixes (``7plus1`` agentview + wrist
+or ``agentview8``) against a frozen RoboRubric-4B ``/v1/systemone`` endpoint
+without simulator rollback:
+
+- ``rgen`` mode: generic 5-level RoboReward rubric.
+- ``dynamic`` mode: optional 1-demo anchor macro rubric with sticky optional
+  English stage updates (or per-call required rubrics when ``compact=False``
+  and ``anchor_file=None``).
+- Compact deduped sliding window with truth-grounded ``calibration_note``.
+- Unilateral mid-call execution anomaly brake (``anomaly_regression`` and
+  ``anomaly_grasp_drop``) that never stops early on high visual progress.
 """
 
 from __future__ import annotations
@@ -36,56 +32,86 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any, Sequence
+from typing import Annotated, Any
 from urllib.request import ProxyHandler, build_opener
 
-import numpy as np
 from pydantic import Field
 
-from robots.robocasa.roborubric_client import (
-    CASE_ID_ENV,
-    CUSTOM_INSTRUCTIONS,
-    DEFAULT_TIMEOUT_S,
+from robots.robocasa.prompts.stage_rubric import (
+    CALIBRATION_NOTE_TEMPLATE,
+    CUSTOM_SCORE_INSTRUCTIONS,
+    INTERRUPT_NOTE_TEMPLATE,
+    PER_CALL_STAGE_GOAL_DESC,
+    PER_CALL_STAGE_RUBRIC_DESC,
     ROBOREWARD_DEFAULT_CRITERIA,
     ROBOREWARD_DEFAULT_INSTRUCTIONS,
+    STICKY_STAGE_GOAL_DESC,
+    STICKY_STAGE_RUBRIC_DESC,
+    build_dynamic_rldx_tool_doc,
+)
+from robots.robocasa.roborubric_client import (
+    CASE_ID_ENV,
+    DEFAULT_TIMEOUT_S,
     _encode_rgb_png,
-    load_rubric_entry,
+    load_anchor_levels,
     query_roborubric_score,
+)
+from robots.robocasa.stage_rubric_config import (
+    DEFAULT_STAGE_CHECKPOINTS,
+    DEFAULT_STAGE_FRAME_LAYOUT,
+    DEFAULT_WINDOW_SIZE,
+    STAGE_RUBRIC_ANCHOR_FILE_ENV,
+    STAGE_RUBRIC_ANOMALY_STOP_ENV,
+    STAGE_RUBRIC_CHECKPOINTS_ENV,
+    STAGE_RUBRIC_COMPACT_ENV,
+    STAGE_RUBRIC_ENDPOINT_ENV,
+    STAGE_RUBRIC_FRAME_LAYOUT_ENV,
+    STAGE_RUBRIC_MODE_ENV,
+    STAGE_RUBRIC_TIMEOUT_ENV,
+    STAGE_RUBRIC_WINDOW_SIZE_ENV,
+    StageRubricConfig,
+    parse_checkpoints,
 )
 from rpent.tools import Tool, ToolResult
 from rpent.tools.base import tool
+from rpent.utils.logging import get_logger
 
-STAGE_RUBRIC_MODE_ENV = "RPENT_STAGE_RUBRIC_MODE"
-STAGE_RUBRIC_ENDPOINT_ENV = "RPENT_STAGE_RUBRIC_ENDPOINT"
-STAGE_RUBRIC_TIMEOUT_ENV = "RPENT_STAGE_RUBRIC_TIMEOUT_S"
-STAGE_RUBRIC_CHECKPOINTS_ENV = "RPENT_STAGE_RUBRIC_CHECKPOINTS"
-STAGE_RUBRIC_WINDOW_SIZE_ENV = "RPENT_STAGE_RUBRIC_WINDOW_SIZE"
-STAGE_RUBRIC_FRAME_LAYOUT_ENV = "RPENT_STAGE_RUBRIC_FRAME_LAYOUT"
-STAGE_RUBRIC_ANCHOR_FILE_ENV = "RPENT_STAGE_RUBRIC_ANCHOR_FILE"
-STAGE_RUBRIC_ANOMALY_STOP_ENV = "RPENT_STAGE_RUBRIC_ANOMALY_STOP"
-STAGE_RUBRIC_COMPACT_ENV = "RPENT_STAGE_RUBRIC_COMPACT"
+logger = get_logger("stage_rubric_monitor")
 
-DEFAULT_STAGE_CHECKPOINTS = (15, 28)
-DEFAULT_WINDOW_SIZE = 4
-DEFAULT_STAGE_FRAME_LAYOUT = "7plus1"
+__all__ = [
+    "DEFAULT_STAGE_CHECKPOINTS",
+    "DEFAULT_STAGE_FRAME_LAYOUT",
+    "DEFAULT_WINDOW_SIZE",
+    "STAGE_RUBRIC_ANCHOR_FILE_ENV",
+    "STAGE_RUBRIC_ANOMALY_STOP_ENV",
+    "STAGE_RUBRIC_CHECKPOINTS_ENV",
+    "STAGE_RUBRIC_COMPACT_ENV",
+    "STAGE_RUBRIC_ENDPOINT_ENV",
+    "STAGE_RUBRIC_FRAME_LAYOUT_ENV",
+    "STAGE_RUBRIC_MODE_ENV",
+    "STAGE_RUBRIC_TIMEOUT_ENV",
+    "STAGE_RUBRIC_WINDOW_SIZE_ENV",
+    "StageRubricConfig",
+    "StageRubricMonitor",
+    "build_stage_question",
+    "load_anchor_levels",
+    "make_dynamic_rldx_tools",
+    "normalize_stage_rubric",
+    "parse_checkpoints",
+    "sample_call_prefix_pngs",
+]
 
 _LEADING_NUM_RE = re.compile(r"^\s*(?:L(?:evel)?\s*)?\d+\s*[:\-.)]\s*", re.IGNORECASE)
 
-
-def parse_checkpoints(raw: str | None) -> tuple[int, ...]:
-    if raw is None or not raw.strip():
-        return DEFAULT_STAGE_CHECKPOINTS
-    out: list[int] = []
-    for part in raw.split(","):
-        s = part.strip()
-        if not s:
-            continue
-        val = int(s)
-        if val >= 1 and val not in out:
-            out.append(val)
-    return tuple(sorted(out)) if out else DEFAULT_STAGE_CHECKPOINTS
+_ANOMALY_MIN_CHUNK = 24
+_ANOMALY_REGRESSION_MIN_PEAK = 0.65
+_ANOMALY_REGRESSION_MIN_DROP = 0.30
+_ANOMALY_DROP_MAX_E = 0.45
+_ANOMALY_DROP_MIN_DROP = 0.12
+_CALIBRATION_HIGH_E = 0.80
 
 
 def _is_english_ascii(text: str) -> bool:
@@ -96,10 +122,38 @@ def _is_english_ascii(text: str) -> bool:
     return (non_ascii / max(1, len(text))) < 0.05
 
 
+def _clean_goal_text(goal: str | None, *, require_english: bool = False) -> str:
+    cleaned = " ".join((goal or "").strip().split())
+    if require_english and cleaned and not _is_english_ascii(cleaned):
+        return ""
+    return cleaned
+
+
+def _build_custom_question(
+    levels: Sequence[str],
+) -> tuple[dict[str, Any], list[str]]:
+    criteria = {str(i + 1): f"{i + 1} - {desc}" for i, desc in enumerate(levels)}
+    q_spec = {
+        "type": "score",
+        "instructions": CUSTOM_SCORE_INSTRUCTIONS,
+        "criteria": criteria,
+    }
+    display = [f"L{i + 1}: {desc}" for i, desc in enumerate(levels)]
+    return q_spec, display
+
+
 def normalize_stage_rubric(
     options: Sequence[str] | None, *, require_english: bool = False
 ) -> list[str]:
-    """Clean planner-authored ordered stage rubric options into 2..8 crisp descriptions."""
+    """Clean planner-authored ordered rubric options into 2..8 crisp descriptions.
+
+    Args:
+        options: Raw level strings supplied by the planner.
+        require_english: If ``True``, reject rubrics containing non-ASCII text.
+
+    Returns:
+        Normalized level descriptions (length 2..8), or an empty list if invalid.
+    """
     if not options:
         return []
     cleaned: list[str] = []
@@ -128,34 +182,30 @@ def build_stage_question(
     anchor_levels: Sequence[str] | None = None,
     require_english: bool = False,
 ) -> tuple[str, str, dict[str, Any], list[str]]:
-    """Return ``(rubric_source, effective_goal, question_spec, display_levels)``."""
+    """Build the RoboRubric ``/v1/systemone`` question spec for a VLA call.
+
+    Args:
+        mode: Monitoring mode (``"dynamic"`` or ``"rgen"``).
+        task_language: Complete live task instruction.
+        stage_goal: Optional planner-supplied sub-goal.
+        stage_rubric: Optional planner-supplied ordered rubric levels.
+        anchor_levels: Optional preloaded 1-demo macro rubric levels.
+        require_english: Enforce ASCII English validation on dynamic inputs.
+
+    Returns:
+        Tuple ``(rubric_source, effective_goal, question_spec, display_levels)``.
+    """
     if mode == "dynamic":
         levels = normalize_stage_rubric(stage_rubric, require_english=require_english)
         if len(levels) >= 2:
-            criteria = {
-                str(i + 1): f"{i + 1} - {desc}" for i, desc in enumerate(levels)
-            }
-            q_spec = {
-                "type": "score",
-                "instructions": CUSTOM_INSTRUCTIONS,
-                "criteria": criteria,
-            }
-            raw_goal = " ".join((stage_goal or "").strip().split())
-            if require_english and raw_goal and not _is_english_ascii(raw_goal):
-                raw_goal = ""
-            goal = raw_goal or task_language
-            display = [f"L{i + 1}: {desc}" for i, desc in enumerate(levels)]
+            q_spec, display = _build_custom_question(levels)
+            goal = (
+                _clean_goal_text(stage_goal, require_english=require_english)
+                or task_language
+            )
             return "astra_dynamic", goal, q_spec, display
         if anchor_levels and len(anchor_levels) >= 2:
-            criteria = {
-                str(i + 1): f"{i + 1} - {desc}" for i, desc in enumerate(anchor_levels)
-            }
-            q_spec = {
-                "type": "score",
-                "instructions": CUSTOM_INSTRUCTIONS,
-                "criteria": criteria,
-            }
-            display = [f"L{i + 1}: {desc}" for i, desc in enumerate(anchor_levels)]
+            q_spec, display = _build_custom_question(anchor_levels)
             return "demo1_anchor", task_language, q_spec, display
         source = "fallback_rgen"
     else:
@@ -170,49 +220,24 @@ def build_stage_question(
     return source, task_language, q_spec, display
 
 
-def load_anchor_levels(
-    anchor_file: Path | None,
-    *,
-    case_id: str | None = None,
-    task_language: str | None = None,
-) -> list[str]:
-    """Load ordered macro descriptions from a 1-demo rubric JSONL file."""
-    if anchor_file is None or not anchor_file.is_file():
-        return []
-    try:
-        entry = load_rubric_entry(
-            anchor_file, case_id=case_id, task_language=task_language
-        )
-        levels = entry.get("levels") or []
-        ordered = sorted(levels, key=lambda x: int(x.get("level", 0)))
-        out = [
-            " ".join(str(x.get("description", "")).strip().split())
-            for x in ordered
-            if str(x.get("description", "")).strip()
-        ]
-        return out if len(out) >= 2 else []
-    except Exception:
-        return []
-
-
 def _tp_true_count(tp: dict[str, Any] | None) -> int:
     if not isinstance(tp, dict):
         return 0
     return sum(
         1
-        for k, v in tp.items()
-        if isinstance(v, bool) and v is True and "gripper" not in k.lower()
+        for key, val in tp.items()
+        if isinstance(val, bool) and val is True and "gripper" not in key.lower()
     )
 
 
 def _tp_unmet_predicates(tp: dict[str, Any] | None) -> list[str]:
     if not isinstance(tp, dict):
         return []
-    unmet: list[str] = []
-    for k, v in sorted(tp.items()):
-        if isinstance(v, bool) and v is False and "gripper" not in k.lower():
-            unmet.append(k)
-    return unmet
+    return [
+        key
+        for key, val in sorted(tp.items())
+        if isinstance(val, bool) and val is False and "gripper" not in key.lower()
+    ]
 
 
 def sample_call_prefix_pngs(
@@ -221,43 +246,61 @@ def sample_call_prefix_pngs(
     *,
     layout: str = DEFAULT_STAGE_FRAME_LAYOUT,
 ) -> tuple[list[int], list[bytes], bool, int]:
-    """Sample uniformly from THIS tool call's complete ``chunk 0 -> cur`` video prefix."""
+    """Sample uniformly from the current VLA call's ``chunk 0 -> cur`` video prefix.
+
+    Args:
+        primitives: RoboCasa primitives instance exposing ``frame_slice`` and ``env``.
+        call_frame_start: Frame index recorded at the start of the VLA call.
+        layout: ``"7plus1"`` (7 agentview + 1 live wrist) or ``"agentview8"``.
+
+    Returns:
+        Tuple ``(relative_indices, png_bytes, has_wrist, total_segment_frames)``.
+    """
+    import numpy as np
+
     frames = primitives.frame_slice(call_frame_start)
-    n = len(frames)
+    total = len(frames)
     num_av = 7 if layout == "7plus1" else 8
     rel_indices: list[int] = []
     pngs: list[bytes] = []
-    if n > 0:
-        count = min(n, num_av)
-        rel_indices = np.rint(np.linspace(0, n - 1, count)).astype(int).tolist()
+    if total > 0:
+        count = min(total, num_av)
+        rel_indices = np.rint(np.linspace(0, total - 1, count)).astype(int).tolist()
         pngs.extend(_encode_rgb_png(frames[i]) for i in rel_indices)
     else:
         try:
             av = np.asarray(
-                primitives.env.render_camera("agentview", height=256, width=256, depth=False),
+                primitives.env.render_camera(
+                    "agentview", height=256, width=256, depth=False
+                ),
                 dtype=np.uint8,
             )
             pngs.append(_encode_rgb_png(av))
             rel_indices = [0]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Fallback agentview render failed during prefix sampling: %s", exc
+            )
 
     has_wrist = False
     if layout == "7plus1":
         try:
             wrist = np.asarray(
-                primitives.env.render_camera("wrist", height=256, width=256, depth=False),
+                primitives.env.render_camera(
+                    "wrist", height=256, width=256, depth=False
+                ),
                 dtype=np.uint8,
             )
             pngs.append(_encode_rgb_png(wrist))
             has_wrist = True
-        except Exception:
+        except Exception as exc:
+            logger.debug("Wrist camera render unavailable for 7plus1 layout: %s", exc)
             has_wrist = False
-    return rel_indices, pngs[:8], has_wrist, n
+    return rel_indices, pngs[:8], has_wrist, total
 
 
 class StageRubricMonitor:
-    """In-call RoboRubric prefix evaluator + compact calibrated window + anomaly brake."""
+    """In-call RoboRubric prefix evaluator, compact calibrated window, and anomaly brake."""
 
     def __init__(
         self,
@@ -274,31 +317,81 @@ class StageRubricMonitor:
         anomaly_stop: bool = False,
         compact: bool = False,
     ) -> None:
-        mode_norm = (mode or "off").strip().lower()
-        if mode_norm not in ("rgen", "dynamic"):
+        """Initialize the stage rubric monitor.
+
+        Args:
+            endpoint: RoboRubric ``/v1/systemone`` endpoint URL.
+            output_dir: Episode output directory where telemetry JSONL is written.
+            mode: Monitoring mode (``"rgen"`` or ``"dynamic"``).
+            timeout_s: Per-request HTTP timeout in seconds.
+            checkpoints: Chunk indices to evaluate mid-call.
+            window_size: Sliding window size of recent VLA calls.
+            frame_layout: ``"7plus1"`` or ``"agentview8"``.
+            anchor_file: Optional 1-demo anchor rubric JSONL path.
+            case_id: Optional case identifier for anchor lookup.
+            anomaly_stop: Enable unilateral mid-call anomaly early-stop.
+            compact: Enable compact deduped window and truth-grounded calibration.
+
+        Raises:
+            ValueError: If ``mode`` is not ``"rgen"`` or ``"dynamic"`` or if
+                any configuration value fails validation.
+        """
+        resolved_mode = (mode or "off").strip().lower()
+        if resolved_mode not in ("rgen", "dynamic"):
             raise ValueError(f"Unsupported StageRubricMonitor mode: {mode!r}")
-        self.mode = mode_norm
-        self.endpoint = endpoint.strip()
-        self.timeout_s = float(timeout_s)
-        self.checkpoints = tuple(
-            sorted(
-                set(
-                    int(c)
-                    for c in (checkpoints or DEFAULT_STAGE_CHECKPOINTS)
-                    if int(c) >= 1
-                )
+
+        config = StageRubricConfig(
+            mode=resolved_mode,
+            endpoint=endpoint,
+            timeout_s=timeout_s,
+            checkpoints=tuple(checkpoints)
+            if checkpoints is not None
+            else DEFAULT_STAGE_CHECKPOINTS,
+            window_size=window_size,
+            frame_layout=frame_layout,
+            anchor_file=anchor_file,
+            case_id=case_id or os.environ.get(CASE_ID_ENV) or None,
+            anomaly_stop=anomaly_stop,
+            compact=compact,
+        )
+        self._init_from_config(config, output_dir)
+
+    @classmethod
+    def from_config(
+        cls, config: StageRubricConfig, output_dir: Path
+    ) -> StageRubricMonitor:
+        """Construct a :class:`StageRubricMonitor` from a validated config.
+
+        Args:
+            config: Validated :class:`StageRubricConfig` with ``enabled=True``.
+            output_dir: Episode output directory where telemetry JSONL is written.
+
+        Returns:
+            Configured :class:`StageRubricMonitor` instance.
+
+        Raises:
+            ValueError: If ``config.enabled`` is ``False``.
+        """
+        if not config.enabled:
+            raise ValueError(
+                f"Cannot initialize StageRubricMonitor with disabled config: {config!r}"
             )
-        )
-        self.window_size = max(1, int(window_size))
-        self.frame_layout = (
-            frame_layout
-            if frame_layout in ("agentview8", "7plus1")
-            else DEFAULT_STAGE_FRAME_LAYOUT
-        )
-        self.anchor_file = Path(anchor_file) if anchor_file else None
-        self.case_id = case_id or os.environ.get(CASE_ID_ENV) or None
-        self.anomaly_stop = bool(anomaly_stop)
-        self.compact = bool(compact)
+        monitor = cls.__new__(cls)
+        monitor._init_from_config(config, output_dir)
+        return monitor
+
+    def _init_from_config(self, config: StageRubricConfig, output_dir: Path) -> None:
+        self.config = config
+        self.mode = config.mode
+        self.endpoint = config.endpoint
+        self.timeout_s = config.timeout_s
+        self.checkpoints = config.checkpoints
+        self.window_size = config.window_size
+        self.frame_layout = config.frame_layout
+        self.anchor_file = config.anchor_file
+        self.case_id = config.case_id
+        self.anomaly_stop = config.anomaly_stop
+        self.compact = config.compact
         self._opener = build_opener(ProxyHandler({}))
         self._lock = Lock()
         self._events = Path(output_dir) / "decision" / "stage_rubric_events.jsonl"
@@ -314,6 +407,7 @@ class StageRubricMonitor:
         self._anchor_levels_cache: list[str] | None = None
 
     def reset_episode(self) -> None:
+        """Clear per-episode history, sticky rubric state, and anchor cache."""
         with self._lock:
             self._call_counter = 0
             self._history = []
@@ -338,6 +432,140 @@ class StageRubricMonitor:
             )
         return self._anchor_levels_cache
 
+    def _resolve_call_rubric(
+        self,
+        task_language: str,
+        stage_goal: str | None,
+        stage_rubric: Sequence[str] | None,
+    ) -> tuple[str, str, dict[str, Any], list[str]]:
+        if self.mode != "dynamic":
+            source, effective_goal, question_spec, display_levels = (
+                build_stage_question(
+                    mode="rgen",
+                    task_language=task_language,
+                    stage_goal=None,
+                    stage_rubric=None,
+                )
+            )
+            self._active_goal = effective_goal
+            self._active_display = list(display_levels)
+            self._active_source = source
+            return source, effective_goal, question_spec, display_levels
+
+        anchor = self._get_anchor_levels(task_language)
+        req_en = self.config.sticky_optional
+        new_levels = normalize_stage_rubric(stage_rubric, require_english=req_en)
+        if len(new_levels) >= 2:
+            source, effective_goal, question_spec, display_levels = (
+                build_stage_question(
+                    mode="dynamic",
+                    task_language=task_language,
+                    stage_goal=stage_goal,
+                    stage_rubric=new_levels,
+                    anchor_levels=anchor,
+                    require_english=req_en,
+                )
+            )
+            self._active_goal = effective_goal
+            self._active_rubric = list(new_levels)
+            self._active_display = list(display_levels)
+            self._active_source = source
+            self._active_origin = "astra_dynamic"
+            return source, effective_goal, question_spec, display_levels
+
+        if self._active_rubric is not None and len(self._active_rubric) >= 2:
+            goal_override = _clean_goal_text(stage_goal, require_english=req_en)
+            use_goal = goal_override or self._active_goal or task_language
+            _, effective_goal, question_spec, display_levels = build_stage_question(
+                mode="dynamic",
+                task_language=task_language,
+                stage_goal=use_goal,
+                stage_rubric=self._active_rubric,
+                anchor_levels=anchor,
+                require_english=req_en,
+            )
+            source = (
+                "demo1_anchor_sticky"
+                if self._active_origin == "demo1_anchor"
+                else "astra_dynamic_sticky"
+            )
+            self._active_goal = effective_goal
+            self._active_display = list(display_levels)
+            self._active_source = source
+            return source, effective_goal, question_spec, display_levels
+
+        source, effective_goal, question_spec, display_levels = build_stage_question(
+            mode="dynamic",
+            task_language=task_language,
+            stage_goal=stage_goal,
+            stage_rubric=None,
+            anchor_levels=anchor,
+            require_english=req_en,
+        )
+        if source == "demo1_anchor":
+            self._active_goal = effective_goal
+            self._active_rubric = list(anchor)
+            self._active_display = list(display_levels)
+            self._active_source = source
+            self._active_origin = "demo1_anchor"
+        return source, effective_goal, question_spec, display_levels
+
+    def _maybe_anomaly_interrupt(
+        self,
+        *,
+        primitives: Any,
+        state_box: dict[str, Any],
+        chunk_idx: int,
+        cur_e: float,
+        prev_max_e: float,
+        grasp_ever: bool,
+        grasped_now: bool,
+    ) -> str | None:
+        """Check unilateral mid-call anomaly brake conditions."""
+        cur_tp_true = state_box["start_tp_true"]
+        try:
+            cur_tp_true = _tp_true_count(primitives.task_progress())
+        except Exception as exc:
+            logger.debug("task_progress() unavailable during anomaly check: %s", exc)
+        if cur_tp_true > state_box["start_tp_true"]:
+            return None
+
+        reason: str | None = None
+        if (
+            prev_max_e >= _ANOMALY_REGRESSION_MIN_PEAK
+            and (prev_max_e - cur_e) >= _ANOMALY_REGRESSION_MIN_DROP
+        ):
+            reason = "anomaly_regression"
+        elif (
+            grasp_ever
+            and not grasped_now
+            and cur_e < _ANOMALY_DROP_MAX_E
+            and (prev_max_e - cur_e) >= _ANOMALY_DROP_MIN_DROP
+        ):
+            reason = "anomaly_grasp_drop"
+
+        if reason is None:
+            return None
+
+        state_box["anomaly_interrupt"] = {
+            "chunk": int(chunk_idx),
+            "reason": reason,
+            "prev_peak_E": round(prev_max_e, 3),
+            "cur_E": round(cur_e, 3),
+        }
+        with self._lock:
+            self._log(
+                {
+                    "event": "anomaly_interrupt",
+                    "call_idx": state_box["call_idx"],
+                    "chunk": int(chunk_idx),
+                    "reason": reason,
+                    "prev_peak_E": round(prev_max_e, 4),
+                    "cur_E": round(cur_e, 4),
+                }
+            )
+        return reason
+
     def start_call(
         self,
         *,
@@ -349,78 +577,27 @@ class StageRubricMonitor:
         stage_rubric: Sequence[str] | None = None,
         start_task_progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Prepare a per-call monitoring context and chunk callback."""
+        """Prepare a per-call monitoring context and chunk-end callback.
+
+        Args:
+            primitives: RoboCasa primitives instance for frame and progress reads.
+            action_name: Tool name (``"rldx_skill"`` or ``"rldx_arm"``).
+            task_language: Complete live task instruction.
+            call_frame_start: Recorded frame cursor at call entry.
+            stage_goal: Optional planner-supplied sub-goal.
+            stage_rubric: Optional planner-supplied rubric levels.
+            start_task_progress: ``task_progress`` snapshot before the VLA call.
+
+        Returns:
+            Mutable per-call state dictionary containing ``"on_chunk_end"``.
+        """
         with self._lock:
             self._call_counter += 1
             call_idx = self._call_counter
             self._pending_entry = None
-
-            if self.mode == "dynamic":
-                anchor = self._get_anchor_levels(task_language)
-                # Enforce English in compact/anchor mode to prevent non-ASCII rubric drift.
-                req_en = bool(self.compact or self.anchor_file is not None)
-                new_levels = normalize_stage_rubric(stage_rubric, require_english=req_en)
-                if len(new_levels) >= 2:
-                    source, effective_goal, question_spec, display_levels = build_stage_question(
-                        mode="dynamic",
-                        task_language=task_language,
-                        stage_goal=stage_goal,
-                        stage_rubric=new_levels,
-                        anchor_levels=anchor,
-                        require_english=req_en,
-                    )
-                    self._active_goal = effective_goal
-                    self._active_rubric = list(new_levels)
-                    self._active_display = list(display_levels)
-                    self._active_source = source
-                    self._active_origin = "astra_dynamic"
-                elif self._active_rubric is not None and len(self._active_rubric) >= 2:
-                    # Sticky reuse of prior stage rubric (zero rewrite overhead).
-                    goal_override = " ".join((stage_goal or "").strip().split())
-                    if req_en and goal_override and not _is_english_ascii(goal_override):
-                        goal_override = ""
-                    use_goal = goal_override or self._active_goal or task_language
-                    _, effective_goal, question_spec, display_levels = build_stage_question(
-                        mode="dynamic",
-                        task_language=task_language,
-                        stage_goal=use_goal,
-                        stage_rubric=self._active_rubric,
-                        anchor_levels=anchor,
-                        require_english=req_en,
-                    )
-                    source = (
-                        "demo1_anchor_sticky"
-                        if self._active_origin == "demo1_anchor"
-                        else "astra_dynamic_sticky"
-                    )
-                    self._active_goal = effective_goal
-                    self._active_display = list(display_levels)
-                    self._active_source = source
-                else:
-                    source, effective_goal, question_spec, display_levels = build_stage_question(
-                        mode="dynamic",
-                        task_language=task_language,
-                        stage_goal=stage_goal,
-                        stage_rubric=None,
-                        anchor_levels=anchor,
-                        require_english=req_en,
-                    )
-                    if source == "demo1_anchor":
-                        self._active_goal = effective_goal
-                        self._active_rubric = list(anchor)
-                        self._active_display = list(display_levels)
-                        self._active_source = source
-                        self._active_origin = "demo1_anchor"
-            else:
-                source, effective_goal, question_spec, display_levels = build_stage_question(
-                    mode="rgen",
-                    task_language=task_language,
-                    stage_goal=None,
-                    stage_rubric=None,
-                )
-                self._active_goal = effective_goal
-                self._active_display = list(display_levels)
-                self._active_source = source
+            source, effective_goal, question_spec, display_levels = (
+                self._resolve_call_rubric(task_language, stage_goal, stage_rubric)
+            )
 
         state_box: dict[str, Any] = {
             "call_idx": call_idx,
@@ -470,59 +647,16 @@ class StageRubricMonitor:
             if cur_e > state_box["max_e_in_call"]:
                 state_box["max_e_in_call"] = cur_e
 
-            # Unilateral real-world execution anomaly interrupt (ONLY mid-call before final chunk,
-            # NEVER stops early on high progress).
-            if self.anomaly_stop and not is_final and chunk_idx >= 24:
-                cur_tp_true = state_box["start_tp_true"]
-                try:
-                    cur_tp_true = _tp_true_count(primitives.task_progress())
-                except Exception:
-                    pass
-                tp_improved = cur_tp_true > state_box["start_tp_true"]
-                if not tp_improved:
-                    if prev_max_e >= 0.65 and (prev_max_e - cur_e) >= 0.30:
-                        reason = "anomaly_regression"
-                        state_box["anomaly_interrupt"] = {
-                            "chunk": int(chunk_idx),
-                            "reason": reason,
-                            "prev_peak_E": round(prev_max_e, 3),
-                            "cur_E": round(cur_e, 3),
-                        }
-                        self._log(
-                            {
-                                "event": "anomaly_interrupt",
-                                "call_idx": state_box["call_idx"],
-                                "chunk": int(chunk_idx),
-                                "reason": reason,
-                                "prev_peak_E": round(prev_max_e, 4),
-                                "cur_E": round(cur_e, 4),
-                            }
-                        )
-                        return reason
-                    if (
-                        grasp_ever
-                        and (not grasped_now)
-                        and cur_e < 0.45
-                        and (prev_max_e - cur_e) >= 0.12
-                    ):
-                        reason = "anomaly_grasp_drop"
-                        state_box["anomaly_interrupt"] = {
-                            "chunk": int(chunk_idx),
-                            "reason": reason,
-                            "prev_peak_E": round(prev_max_e, 3),
-                            "cur_E": round(cur_e, 3),
-                        }
-                        self._log(
-                            {
-                                "event": "anomaly_interrupt",
-                                "call_idx": state_box["call_idx"],
-                                "chunk": int(chunk_idx),
-                                "reason": reason,
-                                "prev_peak_E": round(prev_max_e, 4),
-                                "cur_E": round(cur_e, 4),
-                            }
-                        )
-                        return reason
+            if self.anomaly_stop and not is_final and chunk_idx >= _ANOMALY_MIN_CHUNK:
+                return self._maybe_anomaly_interrupt(
+                    primitives=primitives,
+                    state_box=state_box,
+                    chunk_idx=chunk_idx,
+                    cur_e=cur_e,
+                    prev_max_e=prev_max_e,
+                    grasp_ever=grasp_ever,
+                    grasped_now=grasped_now,
+                )
             return None
 
         state_box["on_chunk_end"] = on_chunk_end
@@ -580,20 +714,29 @@ class StageRubricMonitor:
                     "probs": [round(float(p), 6) for p in parsed["probs"]],
                 }
             )
-            cp_item = {
-                "c": int(chunk_idx),
-                "lvl": f"{parsed['pred_grade']}/{parsed['k_levels']}",
-                "E": round(float(parsed["expected"]), 4),
-            }
-            state_box["checkpoints"].append(cp_item)
+            state_box["checkpoints"].append(
+                {
+                    "c": int(chunk_idx),
+                    "lvl": f"{parsed['pred_grade']}/{parsed['k_levels']}",
+                    "E": round(float(parsed["expected"]), 4),
+                }
+            )
             state_box["last_ok"] = parsed
         with self._lock:
             self._log(event)
         return parsed
 
     def finish_call(self, state_box: dict[str, Any], result: dict[str, Any]) -> None:
-        """Finalize per-call trace and stage it for attachment in ``get_env_state``."""
-        if state_box.get("final_status") == "success" or result.get("status") == "success":
+        """Finalize per-call trace and stage it for attachment in ``get_env_state``.
+
+        Args:
+            state_box: Per-call state dictionary returned by :meth:`start_call`.
+            result: Raw dictionary returned by ``RLDXSkill.run``.
+        """
+        if (
+            state_box.get("final_status") == "success"
+            or result.get("status") == "success"
+        ):
             with self._lock:
                 self._pending_entry = None
             return
@@ -612,7 +755,9 @@ class StageRubricMonitor:
             ),
             "last_pred": int(last_ok["pred_grade"]) if last_ok is not None else None,
             "last_k": int(last_ok["k_levels"]) if last_ok is not None else None,
-            "last_p_k": round(float(last_ok["p_k"]), 4) if last_ok is not None else None,
+            "last_p_k": round(float(last_ok["p_k"]), 4)
+            if last_ok is not None
+            else None,
             "final_probs": (
                 [round(float(p), 4) for p in last_ok["probs"]]
                 if last_ok is not None
@@ -633,7 +778,17 @@ class StageRubricMonitor:
         task_progress: dict[str, Any] | None = None,
         env_success: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Attach ``step_idx``, push into the sliding window, and return payload for the planner."""
+        """Attach ``step_idx``, push to the sliding window, and return planner payload.
+
+        Args:
+            step_idx: Recorded environment step index.
+            task_progress: Latest simulator ``task_progress`` predicate dict.
+            env_success: Latest simulator ``success`` flag.
+
+        Returns:
+            ``roborubric_window`` dictionary when a VLA call just completed,
+            otherwise ``None``.
+        """
         with self._lock:
             if self._pending_entry is None:
                 return None
@@ -688,30 +843,29 @@ class StageRubricMonitor:
             if self.compact:
                 if self._active_display:
                     payload["active_rubric"] = list(self._active_display)
-                # Truth-grounded calibration check: prevent visual over-optimism when
-                # simulator predicates are still unmet.
                 last_e = raw.get("last_expected")
                 last_pred = raw.get("last_pred")
                 last_k = raw.get("last_k")
                 if (
                     env_success is False
-                    and (not tp_improved)
+                    and not tp_improved
                     and unmet
                     and last_e is not None
-                    and (last_e >= 0.80 or (last_pred is not None and last_pred == last_k))
+                    and (
+                        last_e >= _CALIBRATION_HIGH_E
+                        or (last_pred is not None and last_pred == last_k)
+                    )
                 ):
-                    payload["calibration_note"] = (
-                        f"Visual score reached high level ({last_pred}/{last_k}, E={last_e:.2f}) "
-                        f"but simulator task_progress STILL has unmet predicates {unmet}. "
-                        "Do NOT assume the sub-goal succeeded; inspect wrist/agentview closely "
-                        "(e.g., faucet flow, contact duration, door/button latch, placement bounds) "
-                        "and adjust pose or use localized manual primitives if repeated VLA calls stall."
+                    payload["calibration_note"] = CALIBRATION_NOTE_TEMPLATE.format(
+                        last_pred=last_pred,
+                        last_k=last_k,
+                        last_e=last_e,
+                        unmet=unmet,
                     )
                 if "anomaly_interrupt" in raw:
-                    payload["interrupt_note"] = (
-                        f"VLA was halted early at chunk {raw['anomaly_interrupt']['chunk']} "
-                        f"({raw['anomaly_interrupt']['reason']}) to prevent further scene disruption. "
-                        "Inspect the latest images and recover cleanly before resuming."
+                    payload["interrupt_note"] = INTERRUPT_NOTE_TEMPLATE.format(
+                        chunk=raw["anomaly_interrupt"]["chunk"],
+                        reason=raw["anomaly_interrupt"]["reason"],
                     )
             elif self.mode == "rgen":
                 payload["rubric"] = [
@@ -720,252 +874,120 @@ class StageRubricMonitor:
             return payload
 
 
+def _build_dynamic_rldx_tool(
+    primitives: Any,
+    *,
+    name: str,
+    default_base_clip: float | None,
+    sticky_optional: bool,
+) -> Tool:
+    default_settle_patience = int(os.environ.get("RLDX_SETTLE_PATIENCE", "999"))
+    doc = build_dynamic_rldx_tool_doc(
+        is_arm_only=default_base_clip is not None,
+        sticky_optional=sticky_optional,
+    )
+
+    if sticky_optional:
+
+        def _handler(
+            base_clip: float | None = default_base_clip,
+            max_chunks: int = 70,
+            use_prompt: Any = None,
+            *,
+            prompt: str,
+            stage_goal: Annotated[
+                str | None, Field(description=STICKY_STAGE_GOAL_DESC)
+            ] = None,
+            stage_rubric: Annotated[
+                list[str] | None,
+                Field(max_length=6, description=STICKY_STAGE_RUBRIC_DESC),
+            ] = None,
+            force_reset: bool = False,
+            n_action_steps: int = 8,
+            settle_patience: int = default_settle_patience,
+            settle_eps: float = 0.012,
+        ) -> ToolResult:
+            data = primitives.run_rldx_skill(
+                base_clip,
+                max_chunks,
+                use_prompt,
+                prompt,
+                force_reset,
+                n_action_steps,
+                settle_patience,
+                settle_eps,
+                stage_goal=stage_goal,
+                stage_rubric=stage_rubric,
+            )
+            return ToolResult(data=data)
+
+    else:
+
+        def _handler(
+            base_clip: float | None = default_base_clip,
+            max_chunks: int = 70,
+            use_prompt: Any = None,
+            *,
+            prompt: str,
+            stage_goal: Annotated[
+                str, Field(min_length=4, description=PER_CALL_STAGE_GOAL_DESC)
+            ],
+            stage_rubric: Annotated[
+                list[str],
+                Field(
+                    min_length=2,
+                    max_length=6,
+                    description=PER_CALL_STAGE_RUBRIC_DESC,
+                ),
+            ],
+            force_reset: bool = False,
+            n_action_steps: int = 8,
+            settle_patience: int = default_settle_patience,
+            settle_eps: float = 0.012,
+        ) -> ToolResult:
+            data = primitives.run_rldx_skill(
+                base_clip,
+                max_chunks,
+                use_prompt,
+                prompt,
+                force_reset,
+                n_action_steps,
+                settle_patience,
+                settle_eps,
+                stage_goal=stage_goal,
+                stage_rubric=stage_rubric,
+            )
+            return ToolResult(data=data)
+
+    _handler.__name__ = name
+    _handler.__doc__ = doc
+    return tool(name=name, exclude=("use_prompt",))(_handler)
+
+
 def make_dynamic_rldx_tools(
     primitives: Any, *, sticky_optional: bool = False
 ) -> tuple[Tool, Tool]:
-    """Create ``rldx_skill`` and ``rldx_arm`` tools accepting focused English stage rubric inputs."""
+    """Create ``rldx_skill`` and ``rldx_arm`` tools accepting stage rubric inputs.
 
-    if sticky_optional:
-        @tool(name="rldx_skill", exclude=("use_prompt",))
-        def rldx_skill_sticky(
-            base_clip: float | None = None,
-            max_chunks: int = 70,
-            use_prompt=None,
-            *,
-            prompt: str,
-            stage_goal: Annotated[
-                str | None,
-                Field(
-                    description=(
-                        "OPTIONAL (sticky): English macro sub-goal ONLY when entering a NEW stage "
-                        "(e.g., after a task_progress predicate flips True). Omit/null to reuse "
-                        "the current active stage rubric without overhead."
-                    ),
-                ),
-            ] = None,
-            stage_rubric: Annotated[
-                list[str] | None,
-                Field(
-                    max_length=6,
-                    description=(
-                        "OPTIONAL (sticky): 3-5 ordered ENGLISH macro visual progress levels (L1->LK) "
-                        "ONLY when switching to a NEW stage. Use coarse, clearly visible object states "
-                        "(never 2cm micro-alignments). Omit/null to reuse the active rubric."
-                    ),
-                ),
-            ] = None,
-            force_reset: bool = False,
-            n_action_steps: int = 8,
-            settle_patience: int = int(os.environ.get("RLDX_SETTLE_PATIENCE", 999)),
-            settle_eps: float = 0.012,
-        ) -> ToolResult:
-            """RLDX VLA closed-loop skill — FULL base motion allowed. Pass the complete live task_language verbatim in `prompt`. `stage_goal` and `stage_rubric` are sticky/optional: omit them on consecutive calls within the same stage to reuse the active macro rubric, and only update them in English when transitioning to a new macro stage.
+    Args:
+        primitives: RoboCasa primitives instance exposing ``run_rldx_skill``.
+        sticky_optional: If ``True``, ``stage_goal`` and ``stage_rubric`` are
+            optional/sticky; if ``False``, they are required on every call.
 
-            Args:
-                prompt: Complete live task_language, copied verbatim (never split or paraphrase)
-                stage_goal: Optional English macro sub-goal (set only when switching stages; null reuses active)
-                stage_rubric: Optional 3-5 ordered English macro visual states (set only when switching stages; null reuses active)
-                base_clip: Base motion magnitude cap (default null = no clamp)
-                max_chunks: Action-chunk budget (default 70; Target50 runtime locks RLDX_MAX_CHUNKS=40)
-                force_reset: Force VLA frame history reset (default False)
-                n_action_steps: Actions per VLA chunk (default 8)
-                settle_patience: Settle step budget before declaring done (default 999; do NOT set small)
-                settle_eps: Settle position tolerance, m (default 0.012)
-            """
-            data = primitives.run_rldx_skill(
-                base_clip,
-                max_chunks,
-                use_prompt,
-                prompt,
-                force_reset,
-                n_action_steps,
-                settle_patience,
-                settle_eps,
-                stage_goal=stage_goal,
-                stage_rubric=stage_rubric,
-            )
-            return ToolResult(data=data)
-
-        @tool(name="rldx_arm", exclude=("use_prompt",))
-        def rldx_arm_sticky(
-            base_clip: float | None = 0.1,
-            max_chunks: int = 70,
-            use_prompt=None,
-            *,
-            prompt: str,
-            stage_goal: Annotated[
-                str | None,
-                Field(
-                    description=(
-                        "OPTIONAL (sticky): English macro sub-goal ONLY when entering a NEW stage; "
-                        "omit/null to reuse active rubric."
-                    ),
-                ),
-            ] = None,
-            stage_rubric: Annotated[
-                list[str] | None,
-                Field(
-                    max_length=6,
-                    description=(
-                        "OPTIONAL (sticky): 3-5 ordered ENGLISH macro visual levels ONLY when "
-                        "switching stages; omit/null to reuse active rubric."
-                    ),
-                ),
-            ] = None,
-            force_reset: bool = False,
-            n_action_steps: int = 8,
-            settle_patience: int = int(os.environ.get("RLDX_SETTLE_PATIENCE", 999)),
-            settle_eps: float = 0.012,
-        ) -> ToolResult:
-            """RLDX VLA closed-loop skill — base CLAMPED to small motions (base_clip=0.1 default). Pass the complete live task_language verbatim in `prompt`. `stage_goal` and `stage_rubric` are sticky/optional (omit to reuse active macro rubric).
-
-            Args:
-                prompt: Complete live task_language, copied verbatim (never split or paraphrase)
-                stage_goal: Optional English macro sub-goal (omit/null to reuse active)
-                stage_rubric: Optional 3-5 ordered English macro visual states (omit/null to reuse active)
-                base_clip: Base motion magnitude cap (default 0.1 = small)
-                max_chunks: Action-chunk budget (default 70; Target50 runtime locks RLDX_MAX_CHUNKS=40)
-                force_reset: Force VLA frame history reset (default False)
-                n_action_steps: Actions per VLA chunk (default 8)
-                settle_patience: Settle step budget before declaring done (default 999; do NOT set small)
-                settle_eps: Settle position tolerance, m (default 0.012)
-            """
-            data = primitives.run_rldx_skill(
-                base_clip,
-                max_chunks,
-                use_prompt,
-                prompt,
-                force_reset,
-                n_action_steps,
-                settle_patience,
-                settle_eps,
-                stage_goal=stage_goal,
-                stage_rubric=stage_rubric,
-            )
-            return ToolResult(data=data)
-
-        return rldx_skill_sticky, rldx_arm_sticky
-
-    @tool(name="rldx_skill", exclude=("use_prompt",))
-    def rldx_skill(
-        base_clip: float | None = None,
-        max_chunks: int = 70,
-        use_prompt=None,
-        *,
-        prompt: str,
-        stage_goal: Annotated[
-            str,
-            Field(
-                min_length=4,
-                description=(
-                    "Concise description of the immediate sub-goal/stage targeted by THIS "
-                    "40-chunk VLA call (focused on the currently unmet task_progress predicate)."
-                ),
-            ),
-        ],
-        stage_rubric: Annotated[
-            list[str],
-            Field(
-                min_length=2,
-                max_length=6,
-                description=(
-                    "3 to 5 ordered, visually observable progress levels (lowest to highest) "
-                    "focused specifically on THIS stage_goal, from current state (L1) to "
-                    "completing this stage (LK). Use concrete object states and spatial relations."
-                ),
-            ),
-        ],
-        force_reset: bool = False,
-        n_action_steps: int = 8,
-        settle_patience: int = int(os.environ.get("RLDX_SETTLE_PATIENCE", 999)),
-        settle_eps: float = 0.012,
-    ) -> ToolResult:
-        """RLDX VLA closed-loop skill — FULL base motion allowed. The VLA drives both arm and mobile base. Pass the complete live task_language verbatim in `prompt`; ALSO provide a focused `stage_goal` and ordered `stage_rubric` (3-5 observable progress levels) so RoboRubric-4B can monitor this 40-chunk execution prefix and report fine-grained visual progress back to you.
-
-        Args:
-            prompt: Complete live task_language, copied verbatim (never split or paraphrase)
-            stage_goal: Concise immediate sub-goal targeted right now (aligned to unmet task_progress)
-            stage_rubric: Ordered list of 3-5 visually observable states from current state (L1) to stage completion (LK)
-            base_clip: Base motion magnitude cap (default null = no clamp)
-            max_chunks: Action-chunk budget (default 70; Target50 runtime locks RLDX_MAX_CHUNKS=40)
-            force_reset: Force VLA frame history reset (default False)
-            n_action_steps: Actions per VLA chunk (default 8)
-            settle_patience: Settle step budget before declaring done (default 999; do NOT set small)
-            settle_eps: Settle position tolerance, m (default 0.012)
-        """
-        data = primitives.run_rldx_skill(
-            base_clip,
-            max_chunks,
-            use_prompt,
-            prompt,
-            force_reset,
-            n_action_steps,
-            settle_patience,
-            settle_eps,
-            stage_goal=stage_goal,
-            stage_rubric=stage_rubric,
-        )
-        return ToolResult(data=data)
-
-    @tool(name="rldx_arm", exclude=("use_prompt",))
-    def rldx_arm(
-        base_clip: float | None = 0.1,
-        max_chunks: int = 70,
-        use_prompt=None,
-        *,
-        prompt: str,
-        stage_goal: Annotated[
-            str,
-            Field(
-                min_length=4,
-                description=(
-                    "Concise description of the immediate sub-goal/stage targeted by THIS "
-                    "base-clamped VLA call."
-                ),
-            ),
-        ],
-        stage_rubric: Annotated[
-            list[str],
-            Field(
-                min_length=2,
-                max_length=6,
-                description=(
-                    "3 to 5 ordered, visually observable progress levels (lowest to highest) "
-                    "focused specifically on THIS stage_goal, from current state (L1) to "
-                    "completing this stage (LK)."
-                ),
-            ),
-        ],
-        force_reset: bool = False,
-        n_action_steps: int = 8,
-        settle_patience: int = int(os.environ.get("RLDX_SETTLE_PATIENCE", 999)),
-        settle_eps: float = 0.012,
-    ) -> ToolResult:
-        """RLDX VLA closed-loop skill — base CLAMPED to small motions (base_clip=0.1 default). Pass the complete live task_language verbatim in `prompt`; ALSO provide a focused `stage_goal` and ordered `stage_rubric` (3-5 observable progress levels) so RoboRubric-4B can monitor this 40-chunk execution prefix and report fine-grained visual progress back to you.
-
-        Args:
-            prompt: Complete live task_language, copied verbatim (never split or paraphrase)
-            stage_goal: Concise immediate sub-goal targeted right now
-            stage_rubric: Ordered list of 3-5 visually observable states from current state (L1) to stage completion (LK)
-            base_clip: Base motion magnitude cap (default 0.1 = small)
-            max_chunks: Action-chunk budget (default 70; Target50 runtime locks RLDX_MAX_CHUNKS=40)
-            force_reset: Force VLA frame history reset (default False)
-            n_action_steps: Actions per VLA chunk (default 8)
-            settle_patience: Settle step budget before declaring done (default 999; do NOT set small)
-            settle_eps: Settle position tolerance, m (default 0.012)
-        """
-        data = primitives.run_rldx_skill(
-            base_clip,
-            max_chunks,
-            use_prompt,
-            prompt,
-            force_reset,
-            n_action_steps,
-            settle_patience,
-            settle_eps,
-            stage_goal=stage_goal,
-            stage_rubric=stage_rubric,
-        )
-        return ToolResult(data=data)
-
-    return rldx_skill, rldx_arm
+    Returns:
+        Tuple ``(rldx_skill_tool, rldx_arm_tool)``.
+    """
+    return (
+        _build_dynamic_rldx_tool(
+            primitives,
+            name="rldx_skill",
+            default_base_clip=None,
+            sticky_optional=sticky_optional,
+        ),
+        _build_dynamic_rldx_tool(
+            primitives,
+            name="rldx_arm",
+            default_base_clip=0.1,
+            sticky_optional=sticky_optional,
+        ),
+    )

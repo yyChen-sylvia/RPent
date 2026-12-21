@@ -15,19 +15,24 @@
 """RoboCasaPrimitives — action primitives, perception, and VLA execution for RoboCasa."""
 
 import os
-from typing import Annotated
+from typing import Annotated, Any
 
 import numpy as np
 from pydantic import Field
 
 from robots.robocasa.rldx_skill import RLDXSkill
 from rpent.tools import ToolResult, tool
+from rpent.utils.logging import get_logger
+
+logger = get_logger("robocasa_primitives")
 
 OSC_POS_SCALE = 0.05  # action 1.0 -> 0.05 m target delta
 OSC_ROT_SCALE = 0.5  # action 1.0 -> 0.5 rad
 
 
 class RoboCasaPrimitives:
+    _stage_rubric_monitor: Any = None
+
     def __init__(
         self,
         env_client,
@@ -77,7 +82,7 @@ class RoboCasaPrimitives:
         self._frames = []
 
     # ---- recording methods ----
-    def set_stage_rubric_monitor(self, monitor):
+    def set_stage_rubric_monitor(self, monitor: Any) -> None:
         """Attach optional stage-specific RoboRubric monitor for in-call prefix evaluation."""
         self._stage_rubric_monitor = monitor
 
@@ -600,14 +605,15 @@ class RoboCasaPrimitives:
         # (read _vla_desync BEFORE clearing it)
         fr = bool(force_reset) or self._vla_desync
         self._vla_desync = False
-        stage_monitor = getattr(self, "_stage_rubric_monitor", None)
+        stage_monitor = self._stage_rubric_monitor
         stage_box = None
         on_chunk_end = None
         if stage_monitor is not None:
             action_name = "rldx_arm" if base_clip is not None else "rldx_skill"
             try:
                 start_tp = self.task_progress()
-            except Exception:
+            except Exception as exc:
+                logger.debug("task_progress() unavailable before VLA call: %s", exc)
                 start_tp = None
             stage_box = stage_monitor.start_call(
                 primitives=self,
@@ -631,7 +637,7 @@ class RoboCasaPrimitives:
             record_frame=self.record_frame,
             on_chunk_end=on_chunk_end,
         )
-        if stage_monitor is not None and stage_box is not None:
+        if stage_box is not None:
             stage_monitor.finish_call(stage_box, result)
         result["effective_prompt"] = task_lang
         result["effective_max_chunks"] = max_chunks

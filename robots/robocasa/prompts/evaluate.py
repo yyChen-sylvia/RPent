@@ -16,20 +16,10 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
-from pathlib import Path
 
 from robots.robocasa.memory import memory_from_variables
-from robots.robocasa.roborubric_client import CASE_ID_ENV
-from robots.robocasa.stage_rubric_monitor import (
-    STAGE_RUBRIC_ANCHOR_FILE_ENV,
-    STAGE_RUBRIC_ANOMALY_STOP_ENV,
-    STAGE_RUBRIC_COMPACT_ENV,
-    STAGE_RUBRIC_ENDPOINT_ENV,
-    STAGE_RUBRIC_MODE_ENV,
-    load_anchor_levels,
-)
+from robots.robocasa.prompts.stage_rubric import stage_rubric_prompt_section
 from rpent.prompt import common as base_prompt
 from rpent.prompt.utils import BulletList, PromptNode
 
@@ -231,109 +221,8 @@ def system_prompt(
         "Output": base_prompt.OUTPUT,
         "Next": NEXT,
     }
-    sr_mode = os.environ.get(STAGE_RUBRIC_MODE_ENV, "off").strip().lower()
-    sr_endpoint = os.environ.get(STAGE_RUBRIC_ENDPOINT_ENV, "").strip()
-    sr_anchor_raw = os.environ.get(STAGE_RUBRIC_ANCHOR_FILE_ENV, "").strip()
-    sr_anomaly = os.environ.get(STAGE_RUBRIC_ANOMALY_STOP_ENV, "0").strip() == "1"
-    sr_compact = os.environ.get(STAGE_RUBRIC_COMPACT_ENV, "0").strip() == "1"
-
-    extra_guard_lines: list[str] = []
-    if sr_anomaly:
-        extra_guard_lines.append(
-            "- Unilateral Anomaly Brake: the monitor NEVER stops a call early on high visual scores, "
-            "but may halt a 40-chunk call mid-way (`anomaly_regression` or `anomaly_grasp_drop`) if "
-            "visual progress collapses or an object is dropped with no `task_progress` gain—inspect "
-            "the latest images and recover cleanly before resuming."
-        )
-    if sr_compact:
-        extra_guard_lines.append(
-            "- Truth-Calibrated Window: `roborubric_window` lists `active_rubric` once plus compact "
-            "per-call traces (`c15 -> c28 -> end`). If `calibration_note` warns that visual score is "
-            "high while `task_progress` predicates are STILL False, trust `task_progress`, inspect "
-            "wrist/agentview closely, and adjust pose or use manual primitives if VLA stalls."
-        )
-    extra_guards = ("\n" + "\n".join(extra_guard_lines)) if extra_guard_lines else ""
-
-    if sr_mode == "rgen" and sr_endpoint:
-        prompt["StageProgressMonitor"] = (
-            "Visual Process Monitor (RoboRubric-4B, Generic 5-Level Rubric):\n"
-            "- During each rldx_skill or rldx_arm call (max 40 chunks), a local visual progress model "
-            "evaluates the complete chunk 0 -> c execution video prefix (7 agentview + 1 wrist) at "
-            "checkpoints (c=15, 28, end) using the generic 1-5 progress rubric.\n"
-            "- Each VLA call returns `roborubric_window` (sliding window of the most recent rldx calls' "
-            "checkpoint traces and expected scores E in [0,1])."
-            f"{extra_guards}\n"
-            "- Use this process trace alongside camera views and `task_progress` to see whether the VLA "
-            "made steady progress, peaked mid-call then regressed/dropped, or stayed flat. Always rely "
-            "on `state.success == true` to call finish(status='success')."
-        )
-    elif sr_mode == "dynamic" and sr_endpoint:
-        if sr_compact or sr_anchor_raw:
-            task_hint = (
-                str(variables.get("task_name") or "").strip() or None
-                if variables is not None
-                else None
-            )
-            anchor_levels = (
-                load_anchor_levels(
-                    Path(sr_anchor_raw),
-                    case_id=os.environ.get(CASE_ID_ENV),
-                    task_language=task_hint,
-                )
-                if sr_anchor_raw
-                else []
-            )
-            anchor_block = ""
-            if anchor_levels:
-                formatted = "\n".join(
-                    f"  - L{i + 1}: {desc}" for i, desc in enumerate(anchor_levels)
-                )
-                anchor_block = (
-                    "\n- Preloaded Default 1-Demo Macro Rubric (active automatically when you omit "
-                    "`stage_rubric`):\n"
-                    f"{formatted}"
-                )
-            prompt["StageRubricMonitor"] = (
-                "Sticky Macro Stage-Specific Visual Progress Monitor (RoboRubric-4B):\n"
-                "- Keep `prompt` on `rldx_skill`/`rldx_arm` VERBATIM as the complete live `task_language` "
-                "(NEVER split or paraphrase RLDX's prompt)."
-                f"{anchor_block}\n"
-                "- `stage_goal` and `stage_rubric` are OPTIONAL and STICKY:\n"
-                "  1. OMIT them (or pass null) on consecutive calls within the same stage—the monitor "
-                "automatically reuses the active macro rubric (zero rewriting overhead!).\n"
-                "  2. Update them ONLY when entering a NEW macro sub-stage (e.g., after a `task_progress` "
-                "predicate flips True, or when isolating a stubborn unmet sub-goal). ALWAYS write in "
-                "English with 3-5 COARSE, clearly visually distinguishable macro states (L1 -> LK) "
-                "grounded in object/fixture states—NEVER 2cm micro-alignments.\n"
-                "- During each 40-chunk call, RoboRubric-4B evaluates THIS call's complete chunk 0 -> c "
-                "video prefix (7 agentview + 1 wrist) at checkpoints (c=15, 28, end) against the active "
-                "rubric and returns `roborubric_window`."
-                f"{extra_guards}\n"
-                "- Use `roborubric_window` alongside camera views and `task_progress` to decide whether "
-                "to continue full-task `rldx_skill` or intervene cleanly with localized manual primitives "
-                "(`navigate_to`, `move_to`, `scripted_grasp`, fixture toggle). Always rely on "
-                "`state.success == true` to call finish(status='success')."
-            )
-        else:
-            prompt["StageRubricMonitor"] = (
-                "Programmable Stage-Specific Visual Progress Monitor (RoboRubric-4B):\n"
-                "- On EVERY rldx_skill or rldx_arm call, keep `prompt` verbatim as the complete live "
-                "`task_language` (NEVER split or paraphrase RLDX's prompt), AND also specify:\n"
-                "  1. `stage_goal`: the concrete immediate sub-goal you are targeting RIGHT NOW based on "
-                "the current images, `success_criteria`, and whichever `task_progress` predicates are still False.\n"
-                "  2. `stage_rubric`: 3 to 5 strictly ordered, visually observable progress levels (L1 -> LK) "
-                "focused specifically on THIS `stage_goal` — from the current state at chunk 0 (L1) through "
-                "fine-grained intermediate physical milestones (approaching/opening, grasping, carrying/aligning, "
-                "releasing/toggling) to completing this stage (LK). Always write monotonically ordered levels "
-                "using observable object states and spatial relations (never unordered failure categories).\n"
-                "- During the 40-chunk execution, RoboRubric-4B evaluates THIS call's complete chunk 0 -> c "
-                "video prefix (7 agentview + 1 wrist) at checkpoints (c=15, 28, end) against your `stage_rubric`, "
-                "and returns `roborubric_window` (sliding window of recent rldx calls' raw traces and probabilities) "
-                "directly to you.\n"
-                "- Use `roborubric_window` alongside camera views and `task_progress` to diagnose what happened "
-                "inside the 40-chunk video (e.g., smoothly advancing across sub-levels -> keep calling rldx_skill; "
-                "peaked mid-call at L3 then dropped to L2 -> handle recovery; flat across multiple calls -> "
-                "adjust base pose or use manual primitives to unblock the exact bottleneck). Always rely on "
-                "`state.success == true` to call finish(status='success')."
-            )
+    rubric_section = stage_rubric_prompt_section(variables=variables)
+    if rubric_section is not None:
+        title, body = rubric_section
+        prompt[title] = body
     return prompt

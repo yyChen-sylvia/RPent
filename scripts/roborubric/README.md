@@ -52,12 +52,14 @@ irreversibility (no simulator rollback) and a fixed VLA chunk budget
 
 | Path | Role |
 |---|---|
-| `robots/robocasa/roborubric_client.py` | Lightweight `/v1/systemone` score client, PNG encoder, and rubric JSONL loader |
+| `robots/robocasa/roborubric_client.py` | Lightweight `/v1/systemone` score client, lazy PNG encoder, and anchor rubric JSONL loader |
+| `robots/robocasa/stage_rubric_config.py` | Typed `StageRubricConfig` dataclass with boundary env parsing and validation |
 | `robots/robocasa/stage_rubric_monitor.py` | Core `StageRubricMonitor` and sticky dynamic `rldx_skill` / `rldx_arm` tools |
 | `robots/robocasa/rldx_skill.py` | Per-chunk `on_chunk_end` hook with unilateral early-stop support |
 | `robots/robocasa/primitives.py` | `start_call` / `finish_call` lifecycle around `run_rldx_skill()` |
-| `robots/robocasa/toolkit.py` | Monitor initialization, dynamic tool registration, `roborubric_window` injection |
-| `robots/robocasa/prompts/evaluate.py` | `StageProgressMonitor` (`rgen`) and `StageRubricMonitor` (`dynamic`) prompt sections |
+| `robots/robocasa/toolkit.py` | Monitor initialization via `StageRubricConfig`, dynamic tool registration, `roborubric_window` injection |
+| `robots/robocasa/prompts/stage_rubric.py` | Dedicated prompt templates, scorer rubrics, tool docstrings, and `stage_rubric_prompt_section()` |
+| `robots/robocasa/prompts/evaluate.py` | Composes `StageProgressMonitor` / `StageRubricMonitor` via `stage_rubric_prompt_section()` |
 | `scripts/roborubric/run_stage_rubric_eval.py` | Single-episode and multi-worker evaluation runner |
 | `scripts/roborubric/audit_stage_rubric.py` | Paired comparison, exact McNemar test, task-family breadth, and RR4B telemetry audit |
 | `scripts/roborubric/assets/rubrics_seen80_1demo.jsonl` | 1-Demo macro rubric anchors for all 80 Composite-Seen cases |
@@ -154,5 +156,5 @@ python scripts/roborubric/audit_stage_rubric.py \
 ## Unit Tests
 
 ```bash
-pytest tests/test_stage_rubric_monitor.py
+pytest tests/unit_tests/robots/robocasa/test_stage_rubric_monitor.py
 ```

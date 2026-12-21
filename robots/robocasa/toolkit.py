@@ -20,28 +20,15 @@ RoboCasa primitives (``move_to``, ``rldx_skill``, ``release``, ...) on top.
 
 from __future__ import annotations
 
-import os
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from robots.robocasa import tools as robocasa_tools
-from robots.robocasa.roborubric_client import DEFAULT_TIMEOUT_S
 from robots.robocasa.stage_rubric_monitor import (
-    DEFAULT_STAGE_FRAME_LAYOUT,
-    DEFAULT_WINDOW_SIZE,
-    STAGE_RUBRIC_ANCHOR_FILE_ENV,
-    STAGE_RUBRIC_ANOMALY_STOP_ENV,
-    STAGE_RUBRIC_CHECKPOINTS_ENV,
-    STAGE_RUBRIC_COMPACT_ENV,
-    STAGE_RUBRIC_ENDPOINT_ENV,
-    STAGE_RUBRIC_FRAME_LAYOUT_ENV,
-    STAGE_RUBRIC_MODE_ENV,
-    STAGE_RUBRIC_TIMEOUT_ENV,
-    STAGE_RUBRIC_WINDOW_SIZE_ENV,
+    StageRubricConfig,
     StageRubricMonitor,
     make_dynamic_rldx_tools,
-    parse_checkpoints,
 )
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
@@ -58,6 +45,8 @@ logger = get_logger("robocasa_toolkit")
 
 class RoboCasaToolkit(Toolkit):
     """Toolkit for the RoboCasa robot."""
+
+    _stage_rubric_monitor: StageRubricMonitor | None = None
 
     def __init__(
         self,
@@ -83,39 +72,11 @@ class RoboCasaToolkit(Toolkit):
         self._mode = mode
         self._attempt = 1
         self._attempts_per_session = max(0, int(attempts_per_session))
-        self._stage_rubric_monitor: StageRubricMonitor | None = None
-        sr_mode = os.environ.get(STAGE_RUBRIC_MODE_ENV, "off").strip().lower()
-        sr_endpoint = os.environ.get(STAGE_RUBRIC_ENDPOINT_ENV, "").strip()
-        if mode == "evaluation" and sr_mode in ("rgen", "dynamic") and sr_endpoint:
-            sr_timeout = float(
-                os.environ.get(STAGE_RUBRIC_TIMEOUT_ENV, str(DEFAULT_TIMEOUT_S))
-            )
-            sr_checkpoints = parse_checkpoints(
-                os.environ.get(STAGE_RUBRIC_CHECKPOINTS_ENV)
-            )
-            sr_window = int(
-                os.environ.get(STAGE_RUBRIC_WINDOW_SIZE_ENV, str(DEFAULT_WINDOW_SIZE))
-            )
-            sr_layout = os.environ.get(
-                STAGE_RUBRIC_FRAME_LAYOUT_ENV, DEFAULT_STAGE_FRAME_LAYOUT
-            )
-            sr_anchor_raw = os.environ.get(STAGE_RUBRIC_ANCHOR_FILE_ENV, "").strip()
-            sr_anchor = Path(sr_anchor_raw) if sr_anchor_raw else None
-            sr_anomaly = (
-                os.environ.get(STAGE_RUBRIC_ANOMALY_STOP_ENV, "0").strip() == "1"
-            )
-            sr_compact = os.environ.get(STAGE_RUBRIC_COMPACT_ENV, "0").strip() == "1"
-            self._stage_rubric_monitor = StageRubricMonitor(
-                sr_endpoint,
-                output_dir,
-                mode=sr_mode,
-                timeout_s=sr_timeout,
-                checkpoints=sr_checkpoints,
-                window_size=sr_window,
-                frame_layout=sr_layout,
-                anchor_file=sr_anchor,
-                anomaly_stop=sr_anomaly,
-                compact=sr_compact,
+        self._stage_rubric_monitor = None
+        stage_rubric_cfg = StageRubricConfig.from_env()
+        if mode == "evaluation" and stage_rubric_cfg.enabled:
+            self._stage_rubric_monitor = StageRubricMonitor.from_config(
+                stage_rubric_cfg, output_dir
             )
         self.init_primitives(
             runtime_kwargs={
@@ -158,12 +119,9 @@ class RoboCasaToolkit(Toolkit):
             self._stage_rubric_monitor is not None
             and self._stage_rubric_monitor.mode == "dynamic"
         ):
-            sticky_opt = bool(
-                self._stage_rubric_monitor.compact
-                or self._stage_rubric_monitor.anchor_file is not None
-            )
             for dyn_tool in make_dynamic_rldx_tools(
-                self._primitives, sticky_optional=sticky_opt
+                self._primitives,
+                sticky_optional=self._stage_rubric_monitor.config.sticky_optional,
             ):
                 self.add_tool(dyn_tool, replace=True)
 
@@ -242,7 +200,7 @@ class RoboCasaToolkit(Toolkit):
                 )
         out = robocasa_tools.view_env_state(record.step_idx, state=self._state)
         out.data["agent_elapsed_s"] = elapsed_s
-        if getattr(self, "_stage_rubric_monitor", None) is not None:
+        if self._stage_rubric_monitor is not None:
             extras = record.extras or {}
             sr_window = self._stage_rubric_monitor.consume_window_for_step(
                 record.step_idx,
@@ -276,7 +234,7 @@ class RoboCasaToolkit(Toolkit):
             primitives.reset()
         primitives.start_recording()
         self._action_frame_cursor = primitives.recorded_frame_count()
-        if getattr(self, "_stage_rubric_monitor", None) is not None:
+        if self._stage_rubric_monitor is not None:
             self._stage_rubric_monitor.reset_episode()
         record = robocasa_tools.dump_state(primitives, self._state, log=None)
         try:
@@ -288,7 +246,7 @@ class RoboCasaToolkit(Toolkit):
         except Exception as e:
             logger.warning("failed to save success_criteria.md: %s", e)
         self._primitives = primitives
-        if getattr(self, "_stage_rubric_monitor", None) is not None:
+        if self._stage_rubric_monitor is not None:
             primitives.set_stage_rubric_monitor(self._stage_rubric_monitor)
         self._publish_step(record)
 

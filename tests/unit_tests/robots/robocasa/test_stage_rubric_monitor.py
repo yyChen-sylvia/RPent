@@ -12,52 +12,71 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for StageRubricMonitor (v2.1), RoboRubric client, and eval utilities."""
+"""Offline unit tests for StageRubricMonitor (v2.1), config, prompts, and eval utils."""
 
 from __future__ import annotations
 
 import io
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
+from robots.robocasa import toolkit as robocasa_toolkit
 from robots.robocasa.prompts.evaluate import system_prompt
+from robots.robocasa.prompts.stage_rubric import stage_rubric_prompt_section
 from robots.robocasa.roborubric_client import (
     CASE_ID_ENV,
     _encode_rgb_png,
+    load_anchor_levels,
     load_rubric_entry,
     query_roborubric_score,
 )
-from robots.robocasa.stage_rubric_monitor import (
+from robots.robocasa.stage_rubric_config import (
     STAGE_RUBRIC_ANCHOR_FILE_ENV,
     STAGE_RUBRIC_ANOMALY_STOP_ENV,
+    STAGE_RUBRIC_CHECKPOINTS_ENV,
     STAGE_RUBRIC_COMPACT_ENV,
     STAGE_RUBRIC_ENDPOINT_ENV,
+    STAGE_RUBRIC_FRAME_LAYOUT_ENV,
     STAGE_RUBRIC_MODE_ENV,
-    StageRubricMonitor,
-    build_stage_question,
-    load_anchor_levels,
-    make_dynamic_rldx_tools,
-    normalize_stage_rubric,
+    STAGE_RUBRIC_TIMEOUT_ENV,
+    STAGE_RUBRIC_WINDOW_SIZE_ENV,
+    StageRubricConfig,
     parse_checkpoints,
 )
+from robots.robocasa.stage_rubric_monitor import (
+    StageRubricMonitor,
+    build_stage_question,
+    make_dynamic_rldx_tools,
+    normalize_stage_rubric,
+)
+from rpent.dashboard.events import NullDashboardEventSink
+from rpent.memory import MemoryManager
+from rpent.prompt.utils import format_prompt
+from rpent.utils import templates
 from scripts.roborubric.audit_stage_rubric import (
     compute_arm_stats,
     exact_mcnemar_pvalue,
     load_arm,
 )
-from scripts.roborubric.run_stage_rubric_eval import (
-    load_composite_seen_cases,
-    main as eval_main,
-)
+from scripts.roborubric.run_stage_rubric_eval import load_composite_seen_cases
+from scripts.roborubric.run_stage_rubric_eval import main as eval_main
 
 
 class _FakeEnv:
     def render_camera(
-        self, camera_name: str, height: int = 256, width: int = 256, depth: bool = False
+        self,
+        camera_name: str,
+        height: int = 256,
+        width: int = 256,
+        depth: bool = False,
     ):
         return np.zeros((height, width, 3), dtype=np.uint8)
 
@@ -65,7 +84,9 @@ class _FakeEnv:
 class _FakePrimitives:
     def __init__(self) -> None:
         self.env = _FakeEnv()
-        self._frames = [np.full((64, 64, 3), i % 256, dtype=np.uint8) for i in range(400)]
+        self._frames = [
+            np.full((64, 64, 3), i % 256, dtype=np.uint8) for i in range(400)
+        ]
         self.calls: list[dict] = []
 
     def frame_slice(self, start: int):
@@ -113,6 +134,70 @@ class _FakeOpener:
         return _FakeResponse(json.dumps(self.payload).encode("utf-8"))
 
 
+def test_stage_rubric_config_from_env_and_validation(tmp_path: Path) -> None:
+    default_cfg = StageRubricConfig.from_env({})
+    assert default_cfg.mode == "off"
+    assert default_cfg.enabled is False
+    assert default_cfg.sticky_optional is False
+
+    anchor_path = tmp_path / "anchors.jsonl"
+    env = {
+        STAGE_RUBRIC_MODE_ENV: "dynamic",
+        STAGE_RUBRIC_ENDPOINT_ENV: "http://127.0.0.1:18181/v1/systemone",
+        STAGE_RUBRIC_TIMEOUT_ENV: "12.5",
+        STAGE_RUBRIC_CHECKPOINTS_ENV: "28, 15, 28",
+        STAGE_RUBRIC_WINDOW_SIZE_ENV: "4",
+        STAGE_RUBRIC_FRAME_LAYOUT_ENV: "7plus1",
+        STAGE_RUBRIC_ANCHOR_FILE_ENV: str(anchor_path),
+        STAGE_RUBRIC_ANOMALY_STOP_ENV: "1",
+        STAGE_RUBRIC_COMPACT_ENV: "1",
+        CASE_ID_ENV: "case07",
+    }
+    cfg = StageRubricConfig.from_env(env)
+    assert cfg.enabled is True
+    assert cfg.sticky_optional is True
+    assert cfg.checkpoints == (15, 28)
+    assert cfg.timeout_s == 12.5
+    assert cfg.anchor_file == anchor_path
+    assert cfg.case_id == "case07"
+    assert StageRubricConfig.from_env(cfg.to_env()) == cfg
+
+    for bad_env in (
+        {STAGE_RUBRIC_MODE_ENV: "invalid_mode"},
+        {STAGE_RUBRIC_TIMEOUT_ENV: "-5"},
+        {STAGE_RUBRIC_TIMEOUT_ENV: "abc"},
+        {STAGE_RUBRIC_WINDOW_SIZE_ENV: "0"},
+        {STAGE_RUBRIC_FRAME_LAYOUT_ENV: "invalid_layout"},
+        {STAGE_RUBRIC_CHECKPOINTS_ENV: "0,15"},
+        {STAGE_RUBRIC_CHECKPOINTS_ENV: "not_an_int"},
+        {STAGE_RUBRIC_COMPACT_ENV: "maybe"},
+        {STAGE_RUBRIC_ANOMALY_STOP_ENV: "2"},
+    ):
+        with pytest.raises(ValueError):
+            StageRubricConfig.from_env(bad_env)
+
+
+def test_optional_imports_succeed_without_pillow() -> None:
+    code = """
+import sys
+sys.modules["PIL"] = None
+sys.modules["PIL.Image"] = None
+import robots.robocasa.roborubric_client
+import robots.robocasa.stage_rubric_config
+import robots.robocasa.prompts.stage_rubric
+import robots.robocasa.prompts.evaluate
+import robots.robocasa.stage_rubric_monitor
+assert robots.robocasa.stage_rubric_config.StageRubricConfig.from_env({}).mode == "off"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_roborubric_client_encode_load_and_query(tmp_path: Path) -> None:
     png = _encode_rgb_png(np.zeros((16, 16, 3), dtype=np.uint8))
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
@@ -133,9 +218,13 @@ def test_roborubric_client_encode_load_and_query(tmp_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
-    assert load_rubric_entry(rubric_file, case_id="case01")["task"] == "ScrubCuttingBoard"
     assert (
-        load_rubric_entry(rubric_file, task_language="Scrub the cutting board")["case_id"]
+        load_rubric_entry(rubric_file, case_id="case01")["task"] == "ScrubCuttingBoard"
+    )
+    assert (
+        load_rubric_entry(rubric_file, task_language="Scrub the cutting board")[
+            "case_id"
+        ]
         == "case01"
     )
 
@@ -154,7 +243,11 @@ def test_roborubric_client_encode_load_and_query(tmp_path: Path) -> None:
         10.0,
         "Scrub the cutting board",
         [png, png],
-        {"type": "score", "instructions": "Rate", "criteria": {"1": "a", "2": "b", "3": "c"}},
+        {
+            "type": "score",
+            "instructions": "Rate",
+            "criteria": {"1": "a", "2": "b", "3": "c"},
+        },
         has_wrist=True,
     )
     assert status == "ok" and err is None and elapsed >= 0.0
@@ -325,12 +418,17 @@ def test_dynamic_rldx_tools_schema_and_prompts() -> None:
     with patch.dict(os.environ, {**env_patch, STAGE_RUBRIC_MODE_ENV: "off"}):
         p0 = system_prompt()
         assert "StageProgressMonitor" not in p0 and "StageRubricMonitor" not in p0
+        assert stage_rubric_prompt_section() is None
     with patch.dict(os.environ, {**env_patch, STAGE_RUBRIC_MODE_ENV: "rgen"}):
         p1 = system_prompt()
         assert "StageProgressMonitor" in p1 and "StageRubricMonitor" not in p1
+        rendered_rgen = format_prompt(p1["StageProgressMonitor"])
+        assert "generic 1-5 progress rubric" in rendered_rgen
     with patch.dict(os.environ, {**env_patch, STAGE_RUBRIC_MODE_ENV: "dynamic"}):
         p2 = system_prompt()
         assert "StageRubricMonitor" in p2 and "StageProgressMonitor" not in p2
+        rendered_legacy = format_prompt(p2["StageRubricMonitor"])
+        assert "`stage_goal`" in rendered_legacy and "`stage_rubric`" in rendered_legacy
 
 
 def test_v21_sticky_anchor_english_compact_and_calibration(tmp_path: Path) -> None:
@@ -400,7 +498,9 @@ def test_v21_sticky_anchor_english_compact_and_calibration(tmp_path: Path) -> No
         )
         assert b1["rubric_source"] == "demo1_anchor"
         assert b1["on_chunk_end"](15, 40, "cap", False, False) is None
-        assert b1["on_chunk_end"](28, 40, "cap", False, False) is None  # NEVER stops on high E
+        assert (
+            b1["on_chunk_end"](28, 40, "cap", False, False) is None
+        )  # NEVER stops on high E
         assert b1["on_chunk_end"](40, 40, "cap", False, False) is None
         mon.finish_call(b1, {"chunks": 40, "status": "cap"})
         w1 = mon.consume_window_for_step(
@@ -443,7 +543,11 @@ def test_v21_sticky_anchor_english_compact_and_calibration(tmp_path: Path) -> No
             task_language="Put bread in toaster and press lever",
             call_frame_start=30,
             stage_goal="Press toaster lever down",
-            stage_rubric=["Hand away from lever", "Hand touching lever", "Lever pressed down"],
+            stage_rubric=[
+                "Hand away from lever",
+                "Hand touching lever",
+                "Lever pressed down",
+            ],
             start_task_progress={"bread_in_toaster": True, "lever_down": False},
         )
         assert b4["rubric_source"] == "astra_dynamic"
@@ -662,19 +766,87 @@ def test_v21_sticky_tool_schema_and_anchor_prompt(tmp_path: Path) -> None:
         CASE_ID_ENV: "case07",
     }
     with patch.dict(os.environ, env_patch):
-        p = system_prompt()
-        txt = str(p["StageRubricMonitor"])
-        assert "Preloaded Default 1-Demo Macro Rubric" in txt
-        assert "Object placed in target" in txt
-        assert "OPTIONAL and STICKY" in txt
-        assert "Unilateral Anomaly Brake" in txt
-        assert "Truth-Calibrated Window" in txt
+        prompt_tree = system_prompt()
+        rendered = format_prompt(
+            prompt_tree,
+            variables={
+                "task_name": "DemoTask",
+                "memory_dir": str(tmp_path / "memory"),
+            },
+        )
+        assert "StageRubricMonitor" in rendered
+        assert "Preloaded Default 1-Demo Macro Rubric" in rendered
+        assert "Object placed in target" in rendered
+        assert "OPTIONAL and STICKY" in rendered
+        assert "Unilateral Anomaly Brake" in rendered
+        assert "Truth-Calibrated Window" in rendered
+        assert "{{" not in rendered
+
+
+def test_toolkit_wires_stage_rubric_monitor_only_in_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fake_single_arm_primitives: type,
+) -> None:
+    import robots.robocasa.primitives as primitives_module
+
+    base_fake_cls = fake_single_arm_primitives.for_robot(
+        primitives_module.RoboCasaPrimitives
+    )
+
+    class _FakeWithMonitor(base_fake_cls):
+        def set_stage_rubric_monitor(self, monitor) -> None:
+            self.attached_monitor = monitor
+
+    monkeypatch.setattr(
+        templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
+    )
+    monkeypatch.setattr(primitives_module, "RoboCasaPrimitives", _FakeWithMonitor)
+    monkeypatch.setattr(robocasa_toolkit, "get_output_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        robocasa_toolkit.robocasa_tools,
+        "dump_state",
+        lambda primitives, state, log: SimpleNamespace(
+            step_idx=0, terminated=False, extras={}
+        ),
+    )
+
+    env_patch = {
+        STAGE_RUBRIC_MODE_ENV: "dynamic",
+        STAGE_RUBRIC_ENDPOINT_ENV: "http://127.0.0.1:18181/v1/systemone",
+        STAGE_RUBRIC_COMPACT_ENV: "1",
+        STAGE_RUBRIC_ANOMALY_STOP_ENV: "1",
+    }
+    with patch.dict(os.environ, env_patch):
+        eval_tk = robocasa_toolkit.RoboCasaToolkit(
+            runtime_kwargs={"env_client": object(), "vla_client": object()},
+            dashboard_events=NullDashboardEventSink(),
+            memory=MemoryManager(tmp_path / "memory"),
+            mode="evaluation",
+        )
+        assert eval_tk._stage_rubric_monitor is not None
+        assert eval_tk._primitives.attached_monitor is eval_tk._stage_rubric_monitor
+        rldx_skill = {t.name: t for t in eval_tk.list_tools()}["rldx_skill"]
+        assert "stage_goal" in rldx_skill.input_schema["properties"]
+        assert "stage_goal" not in rldx_skill.input_schema.get("required", [])
+
+        explore_tk = robocasa_toolkit.RoboCasaToolkit(
+            runtime_kwargs={"env_client": object(), "vla_client": object()},
+            dashboard_events=NullDashboardEventSink(),
+            memory=MemoryManager(tmp_path / "memory"),
+            mode="exploration",
+        )
+        assert explore_tk._stage_rubric_monitor is None
+        explore_rldx = {t.name: t for t in explore_tk.list_tools()}["rldx_skill"]
+        assert "stage_goal" not in explore_rldx.input_schema["properties"]
 
 
 def test_eval_runner_dry_run_and_audit_helpers(tmp_path: Path) -> None:
     cases = load_composite_seen_cases()
     assert len(cases) == 80
-    assert cases["case01"]["task"] == "ScrubCuttingBoard" and cases["case01"]["seed"] == 1
+    assert (
+        cases["case01"]["task"] == "ScrubCuttingBoard" and cases["case01"]["seed"] == 1
+    )
 
     out_dir = tmp_path / "dry-arm2"
     rc = eval_main(
@@ -706,7 +878,14 @@ def test_eval_runner_dry_run_and_audit_helpers(tmp_path: Path) -> None:
     ep_ok = arm_dir / "case01" / "attempt_01"
     ep_ok.mkdir(parents=True)
     (ep_ok / "result.json").write_text(
-        json.dumps({"valid": True, "success": True, "task_name": "ScrubCuttingBoard", "elapsed_s": 120.5}),
+        json.dumps(
+            {
+                "valid": True,
+                "success": True,
+                "task_name": "ScrubCuttingBoard",
+                "elapsed_s": 120.5,
+            }
+        ),
         encoding="utf-8",
     )
     (ep_ok / "states.json").write_text(
@@ -714,7 +893,10 @@ def test_eval_runner_dry_run_and_audit_helpers(tmp_path: Path) -> None:
             {
                 "steps": [
                     {"extras": {"task_progress": {"done": False}}},
-                    {"command": {"action": "rldx_skill"}, "extras": {"task_progress": {"done": True}}},
+                    {
+                        "command": {"action": "rldx_skill"},
+                        "extras": {"task_progress": {"done": True}},
+                    },
                 ]
             }
         ),
@@ -723,10 +905,19 @@ def test_eval_runner_dry_run_and_audit_helpers(tmp_path: Path) -> None:
     ep_glitch = arm_dir / "case02" / "attempt_01"
     ep_glitch.mkdir(parents=True)
     (ep_glitch / "result.json").write_text(
-        json.dumps({"valid": True, "success": False, "task_name": "ScrubCuttingBoard", "elapsed_s": 5.0}),
+        json.dumps(
+            {
+                "valid": True,
+                "success": False,
+                "task_name": "ScrubCuttingBoard",
+                "elapsed_s": 5.0,
+            }
+        ),
         encoding="utf-8",
     )
-    (ep_glitch / "states.json").write_text(json.dumps({"steps": [{"extras": {}}]}), encoding="utf-8")
+    (ep_glitch / "states.json").write_text(
+        json.dumps({"steps": [{"extras": {}}]}), encoding="utf-8"
+    )
 
     loaded = load_arm(str(arm_dir))
     assert list(loaded.keys()) == ["case01"]
@@ -818,4 +1009,3 @@ def test_rldx_skill_on_chunk_end_anomaly_and_success_priority() -> None:
     assert res2["status"] == "success"
     assert res2["chunks"] == 2
     assert seen2 == [(1, "cap"), (2, "success")]
-

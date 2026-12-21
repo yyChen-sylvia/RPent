@@ -49,13 +49,17 @@ def _has_real_actions(result_path: Path) -> bool:
     try:
         steps = json.loads(st_path.read_text(encoding="utf-8")).get("steps", [])
         return len(steps) > 1
-    except Exception:
+    except (OSError, json.JSONDecodeError, TypeError):
         return False
 
 
 def _iter_result_files(spec: str) -> list[tuple[str, Path]]:
     """Discover ``(case_id, result.json)`` pairs from a directory or glob pattern."""
-    roots = [Path(p) for p in sorted(glob.glob(spec))] if any(ch in spec for ch in "*?[") else [Path(spec)]
+    roots = (
+        [Path(p) for p in sorted(glob.glob(spec))]
+        if any(ch in spec for ch in "*?[")
+        else [Path(spec)]
+    )
     out: list[tuple[str, Path]] = []
     for root in roots:
         if not root.is_dir():
@@ -76,7 +80,7 @@ def _iter_result_files(spec: str) -> list[tuple[str, Path]]:
 
 
 def _count_turns(ep_dir: Path, steps: list[dict[str, Any]]) -> int:
-    """Count planner turns from wire logs if present, else fallback to action steps."""
+    """Count planner turns from wire logs if present, else fall back to action steps."""
     for wire_name in ("planner-wire", "wire"):
         wire_dir = ep_dir / wire_name
         if wire_dir.is_dir():
@@ -86,13 +90,15 @@ def _count_turns(ep_dir: Path, steps: list[dict[str, Any]]) -> int:
     return max(0, len(steps) - 1)
 
 
-def load_arm(spec: str, *, filter_zero_action: bool = True) -> dict[str, dict[str, Any]]:
+def load_arm(
+    spec: str, *, filter_zero_action: bool = True
+) -> dict[str, dict[str, Any]]:
     """Load valid episode metrics for one evaluation arm."""
     found: dict[str, dict[str, Any]] = {}
     for cid, rpath in _iter_result_files(spec):
         try:
             res = json.loads(rpath.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             continue
         if res.get("valid") is not True:
             continue
@@ -114,7 +120,7 @@ def load_arm(spec: str, *, filter_zero_action: bool = True) -> dict[str, dict[st
         if st_path.is_file():
             try:
                 steps = json.loads(st_path.read_text(encoding="utf-8")).get("steps", [])
-            except Exception:
+            except (OSError, json.JSONDecodeError):
                 steps = []
         row["steps"] = len(steps)
         row["has_task_progress"] = any(
@@ -169,6 +175,7 @@ def load_arm(spec: str, *, filter_zero_action: bool = True) -> dict[str, dict[st
 
 
 def compute_arm_stats(data: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate success rate, task breadth, cost, and RoboRubric telemetry for an arm."""
     n = len(data)
     if n == 0:
         return {"valid": 0}
@@ -205,13 +212,15 @@ def compute_arm_stats(data: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def print_summary_row(label: str, stats: dict[str, Any]) -> None:
+    """Print one formatted arm summary row to stdout."""
     if stats.get("valid", 0) == 0:
         print(f"{label:14s} | valid= 0")
         return
     n = stats["valid"]
     print(
         f"{label:14s} | valid={n:2d} | SR={stats['success']:2d}/{n:2d} "
-        f"({stats['sr_pct']:5.1f}%) | families={stats['tasks_solved']:2d}/{stats['tasks_total']:2d} | "
+        f"({stats['sr_pct']:5.1f}%) | "
+        f"families={stats['tasks_solved']:2d}/{stats['tasks_total']:2d} | "
         f"wall={stats['mean_wall_s']:5.1f}s steps={stats['mean_steps']:4.1f} "
         f"rldx={stats['mean_rldx_calls']:4.1f} turns={stats['mean_turns']:4.1f} | "
         f"RR4B q={stats['rr_queries']} err={stats['rr_errors']} "
@@ -221,6 +230,7 @@ def print_summary_row(label: str, stats: dict[str, Any]) -> None:
 
 
 def build_argparser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser for the paired evaluation audit script."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--arm",
@@ -230,14 +240,19 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--arm0", default=None, help="Path or glob for Arm 0 (off).")
     parser.add_argument("--arm1", default=None, help="Path or glob for Arm 1 (rgen).")
-    parser.add_argument("--arm2", default=None, help="Path or glob for Arm 2 (dynamic).")
-    parser.add_argument("--details", action="store_true", help="Print per-case comparison.")
+    parser.add_argument(
+        "--arm2", default=None, help="Path or glob for Arm 2 (dynamic)."
+    )
+    parser.add_argument(
+        "--details", action="store_true", help="Print per-case comparison."
+    )
     parser.add_argument("--allow-zero-action", action="store_true", default=False)
     parser.add_argument("--json-out", type=Path, default=None)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for auditing and comparing StageRubricMonitor arms."""
     parser = build_argparser()
     args = parser.parse_args(argv)
 
@@ -255,7 +270,9 @@ def main(argv: list[str] | None = None) -> int:
         arm_specs.append((label.strip(), path_spec.strip()))
 
     if not arm_specs:
-        parser.error("Provide at least one arm via --arm LABEL=PATH or --arm0/--arm1/--arm2")
+        parser.error(
+            "Provide at least one arm via --arm LABEL=PATH or --arm0/--arm1/--arm2"
+        )
 
     arms = {
         label: load_arm(spec, filter_zero_action=not args.allow_zero_action)
@@ -286,8 +303,14 @@ def main(argv: list[str] | None = None) -> int:
                 for j in range(i + 1, len(labels)):
                     la, lb = labels[i], labels[j]
                     da, db = arms[la], arms[lb]
-                    a_only = sum(bool(da[c]["success"]) and not bool(db[c]["success"]) for c in common)
-                    b_only = sum(bool(db[c]["success"]) and not bool(da[c]["success"]) for c in common)
+                    a_only = sum(
+                        bool(da[c]["success"]) and not bool(db[c]["success"])
+                        for c in common
+                    )
+                    b_only = sum(
+                        bool(db[c]["success"]) and not bool(da[c]["success"])
+                        for c in common
+                    )
                     p_val = exact_mcnemar_pvalue(a_only, b_only)
                     delta_pp = 100.0 * (b_only - a_only) / len(common)
                     row = {
@@ -302,31 +325,45 @@ def main(argv: list[str] | None = None) -> int:
                     report["mcnemar"].append(row)
                     print(
                         f"{lb} vs {la}: delta={delta_pp:+5.1f} pp "
-                        f"({lb}_only={b_only}, {la}_only={a_only}, exact McNemar p={p_val:.4f})"
+                        f"({lb}_only={b_only}, {la}_only={a_only}, "
+                        f"exact McNemar p={p_val:.4f})"
                     )
 
             print("\n=== TASK-FAMILY BREAKDOWN (PAIRED) ===")
             tasks = sorted({arms[labels[0]][c]["task"] for c in common})
-            header = f"{'TASK':26s} {'N':>2s} | " + " ".join(f"{l:>12s}" for l in labels)
+            header = f"{'TASK':26s} {'N':>2s} | " + " ".join(
+                f"{lbl:>12s}" for lbl in labels
+            )
             print(header)
             print("-" * len(header))
             for task in tasks:
                 t_cases = [c for c in common if arms[labels[0]][c]["task"] == task]
                 cols = []
-                for l in labels:
-                    w = sum(bool(arms[l][c]["success"]) for c in t_cases)
-                    cols.append(f"{w:2d}/{len(t_cases):<2d} ({100.0*w/len(t_cases):4.0f}%)")
-                print(f"{task:26s} {len(t_cases):2d} | " + " ".join(f"{col:>12s}" for col in cols))
+                for lbl in labels:
+                    wins = sum(bool(arms[lbl][c]["success"]) for c in t_cases)
+                    pct = 100.0 * wins / len(t_cases)
+                    cols.append(f"{wins:2d}/{len(t_cases):<2d} ({pct:4.0f}%)")
+                print(
+                    f"{task:26s} {len(t_cases):2d} | "
+                    + " ".join(f"{col:>12s}" for col in cols)
+                )
 
             if args.details:
                 print("\n=== PER-CASE OUTCOMES (PAIRED) ===")
-                hdr = f"{'CASE':7s} {'TASK':24s} | " + " ".join(f"{l:>11s}" for l in labels)
+                hdr = f"{'CASE':7s} {'TASK':24s} | " + " ".join(
+                    f"{lbl:>11s}" for lbl in labels
+                )
                 print(hdr)
                 print("-" * len(hdr))
                 for c in common:
-                    t = arms[labels[0]][c]["task"]
-                    marks = ["WIN" if arms[l][c]["success"] else "fail" for l in labels]
-                    print(f"{c:7s} {t:24s} | " + " ".join(f"{m:>11s}" for m in marks))
+                    task = arms[labels[0]][c]["task"]
+                    marks = [
+                        "WIN" if arms[lbl][c]["success"] else "fail" for lbl in labels
+                    ]
+                    print(
+                        f"{c:7s} {task:24s} | "
+                        + " ".join(f"{mark:>11s}" for mark in marks)
+                    )
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

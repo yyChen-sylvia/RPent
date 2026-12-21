@@ -234,8 +234,11 @@ class RLDXSkill:
         Stops when: env `success` fires / the VLA SETTLES (eef+gripper stop changing for
         `settle_patience` chunks = it's done) / `max_chunks` safety cap.
         base_clip=None -> full base motion; base_clip=v -> clamp base_motion to [-v,v]
-        (whole-body policy: never zero it). Returns status + grasp signals so the LLM
-        decides: continue (call again) vs done vs genuinely-failed."""
+        (whole-body policy: never zero it). When ``on_chunk_end`` is supplied, it is
+        called after each chunk with ``(chunk_idx, max_chunks, status, grasp_ever,
+        grasped_now)`` and may return a non-empty status string to interrupt execution
+        early (environment success always takes precedence). Returns status + grasp
+        signals so the LLM decides: continue (call again) vs done vs genuinely-failed."""
         self._load()
         # Start a fresh video buffer for this run() call (no-op if RLDX_VIDEO_DIR unset).
         self._frames = [] if self._video_dir is not None else None
@@ -324,9 +327,7 @@ class RLDXSkill:
                 break
             eef_now = np.asarray(self.env.eef_pos, np.float64)
             grip_now = float(self.env.gripper_qpos[0])
-            grasped_chunk = bool(
-                g_now or (last_cmd_close and 0.004 < grip_now < 0.039)
-            )
+            grasped_chunk = bool(g_now or (last_cmd_close and 0.004 < grip_now < 0.039))
             eef_min_z = min(eef_min_z, float(eef_now[2]))
             peak_lift = max(peak_lift, float(eef_now[2] - eef_min_z))
             if (
