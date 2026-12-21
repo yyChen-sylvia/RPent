@@ -65,6 +65,7 @@ class RoboCasaPrimitives:
         self._rldx = RLDXSkill(
             self.env, vla_client=vla_client, check_cancelled=check_cancelled
         )
+        self._stage_rubric_monitor = None
         # "mid-call" desync guard: True whenever a NON-VLA primitive (move/navigate/
         # manual grasp) or a reset has stepped the env since the last rldx_skill call.
         # The next rldx_skill then reseeds its per-sim-step frame history (else the VLA
@@ -76,6 +77,10 @@ class RoboCasaPrimitives:
         self._frames = []
 
     # ---- recording methods ----
+    def set_stage_rubric_monitor(self, monitor):
+        """Attach optional stage-specific RoboRubric monitor for in-call prefix evaluation."""
+        self._stage_rubric_monitor = monitor
+
     def start_recording(self):
         self._recording = True
         self._frames = []
@@ -559,6 +564,8 @@ class RoboCasaPrimitives:
         n_action_steps,
         settle_patience,
         settle_eps,
+        stage_goal=None,
+        stage_rubric=None,
     ):
         """Execute RLDX with the environment's live, full task language."""
         del use_prompt  # Accepted for compatibility with historical task recipes.
@@ -593,6 +600,25 @@ class RoboCasaPrimitives:
         # (read _vla_desync BEFORE clearing it)
         fr = bool(force_reset) or self._vla_desync
         self._vla_desync = False
+        stage_monitor = getattr(self, "_stage_rubric_monitor", None)
+        stage_box = None
+        on_chunk_end = None
+        if stage_monitor is not None:
+            action_name = "rldx_arm" if base_clip is not None else "rldx_skill"
+            try:
+                start_tp = self.task_progress()
+            except Exception:
+                start_tp = None
+            stage_box = stage_monitor.start_call(
+                primitives=self,
+                action_name=action_name,
+                task_language=task_lang,
+                call_frame_start=self.recorded_frame_count(),
+                stage_goal=stage_goal,
+                stage_rubric=stage_rubric,
+                start_task_progress=start_tp,
+            )
+            on_chunk_end = stage_box["on_chunk_end"]
         result = self._rldx.run(
             task_lang,
             max_chunks,
@@ -603,7 +629,10 @@ class RoboCasaPrimitives:
             force_reset=fr,
             recording=self._recording,
             record_frame=self.record_frame,
+            on_chunk_end=on_chunk_end,
         )
+        if stage_monitor is not None and stage_box is not None:
+            stage_monitor.finish_call(stage_box, result)
         result["effective_prompt"] = task_lang
         result["effective_max_chunks"] = max_chunks
         result["effective_n_action_steps"] = n_action_steps

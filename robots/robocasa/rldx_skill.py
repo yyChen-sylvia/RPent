@@ -225,6 +225,7 @@ class RLDXSkill:
         force_reset=False,
         recording=False,
         record_frame=None,
+        on_chunk_end=None,
     ):
         """Drive RLDX-1 closed-loop until it FINISHES, not a fixed tiny budget. The VLA
         has no terminate signal (like the eval, which runs to env-success), so we stop
@@ -318,9 +319,14 @@ class RLDXSkill:
                 grasp_obj = grasp_obj or g_obj
             if self.env.check_success():
                 status = "success"
+                if on_chunk_end is not None:
+                    on_chunk_end(c + 1, max_chunks, status, grasp_ever, bool(g_now))
                 break
             eef_now = np.asarray(self.env.eef_pos, np.float64)
             grip_now = float(self.env.gripper_qpos[0])
+            grasped_chunk = bool(
+                g_now or (last_cmd_close and 0.004 < grip_now < 0.039)
+            )
             eef_min_z = min(eef_min_z, float(eef_now[2]))
             peak_lift = max(peak_lift, float(eef_now[2] - eef_min_z))
             if (
@@ -330,9 +336,20 @@ class RLDXSkill:
                 settled += 1
                 if settled >= settle_patience:
                     status = "settled"
+                    if on_chunk_end is not None:
+                        on_chunk_end(
+                            c + 1, max_chunks, status, grasp_ever, grasped_chunk
+                        )
                     break  # VLA idle = finished its action
             else:
                 settled = 0
+            if on_chunk_end is not None:
+                interrupt_status = on_chunk_end(
+                    c + 1, max_chunks, status, grasp_ever, grasped_chunk
+                )
+                if isinstance(interrupt_status, str) and interrupt_status:
+                    status = interrupt_status
+                    break
             eef_prev = eef_now.copy()
             grip_prev = grip_now
         grip = float(self.env.gripper_qpos[0])
